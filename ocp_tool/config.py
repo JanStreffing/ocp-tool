@@ -126,6 +126,12 @@ class OutputPaths:
     plots: Path
 
 
+# How step 15 builds the subgrid orography fields. lott_miller is the OpenIFS
+# definition (subgrid_oro_lott_miller.py); calnoro is ECHAM's and cannot serve
+# OpenIFS; none leaves the input file's fields in place.
+SUBGRID_OROGRAPHY_METHODS = ('lott_miller', 'calnoro', 'none')
+
+
 @dataclass
 class PaleoConfig:
     """Paleo reconstruction configuration."""
@@ -135,6 +141,10 @@ class PaleoConfig:
     modern_reference_dir: Path  # directory containing modern reference files
     icmsh_input_file: Path  # path to ICMSHaackINIT_CORE2 (spectral topo)
     calnoro_binary: Optional[Path]  # path to compiled calnoro binary
+    # Step 15 method: 'lott_miller' (OpenIFS), 'calnoro' (ECHAM) or 'none'
+    subgrid_orography: str = 'lott_miller'
+    # 1' DEM the Lott and Miller statistics are computed from (ETOPO1 Ice)
+    fine_orography: Optional[Path] = None
     # Reconstruction file names (relative to reconstruction_dir)
     ice_mask_file: str = "{exp_id}_icemask_v1.0.nc"
     topography_file: str = "{exp_id}_topo_v1.0.nc"
@@ -403,13 +413,43 @@ def _load_paleo_config(raw: dict, resolve_path) -> Optional[PaleoConfig]:
     paleo_raw = raw.get('paleo', {})
     if not paleo_raw.get('enabled', False):
         return None
+
+    calnoro_binary = (resolve_path(paleo_raw['calnoro_binary'])
+                      if paleo_raw.get('calnoro_binary') else None)
+    fine_orography = (resolve_path(paleo_raw['fine_orography'])
+                      if paleo_raw.get('fine_orography') else None)
+    # A config that names only a calnoro binary predates the method switch and
+    # meant calnoro; keep it working.
+    method = paleo_raw.get('subgrid_orography')
+    if method is None:
+        method = 'calnoro' if calnoro_binary else 'lott_miller'
+    method = str(method).lower()
+    if method not in SUBGRID_OROGRAPHY_METHODS:
+        raise ValueError(
+            f"paleo.subgrid_orography must be one of "
+            f"{', '.join(SUBGRID_OROGRAPHY_METHODS)}, got {method!r}"
+        )
+    if method == 'lott_miller' and fine_orography is None:
+        raise ValueError(
+            "paleo.subgrid_orography is 'lott_miller' (the default for paleo "
+            "runs) but paleo.fine_orography is not set. Point it at a 1 arc-minute "
+            "DEM, the ETOPO1 Ice surface grid (ETOPO1_Ice_c_gmt4.grd), or set "
+            "paleo.subgrid_orography: none to keep the input file's fields."
+        )
+    if method == 'calnoro' and calnoro_binary is None:
+        raise ValueError(
+            "paleo.subgrid_orography is 'calnoro' but paleo.calnoro_binary is not set"
+        )
+
     return PaleoConfig(
         enabled=True,
         experiment_id=paleo_raw['experiment_id'],
         reconstruction_dir=resolve_path(paleo_raw['reconstruction_dir']),
         modern_reference_dir=resolve_path(paleo_raw['modern_reference_dir']),
         icmsh_input_file=resolve_path(paleo_raw['icmsh_input_file']),
-        calnoro_binary=resolve_path(paleo_raw['calnoro_binary']) if paleo_raw.get('calnoro_binary') else None,
+        calnoro_binary=calnoro_binary,
+        subgrid_orography=method,
+        fine_orography=fine_orography,
         ice_mask_file=paleo_raw.get('ice_mask_file', '{exp_id}_icemask_v1.0.nc'),
         topography_file=paleo_raw.get('topography_file', '{exp_id}_topo_v1.0.nc'),
         lsm_file=paleo_raw.get('lsm_file', '{exp_id}_LSM_v1.0.nc'),

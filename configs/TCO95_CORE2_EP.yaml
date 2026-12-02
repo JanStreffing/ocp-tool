@@ -45,8 +45,16 @@ paleo:
   # Path to the ICMSH spectral topography reference file
   icmsh_input_file: "/work/ab0246/a270179/runtime/input/pliomip3/EP/ICMSHaackINIT_CORE2_new3"
 
-  # Path to compiled calnoro binary (set to null to skip SSO computation)
-  calnoro_binary: null  # e.g. "/path/to/calnoro/a.out"
+  # Step 15, the subgrid orography (sdor, isor, anor, slor):
+  #   lott_miller  OpenIFS's definition, from fine_orography plus the
+  #                reconstruction's anomaly from the modern reference (default)
+  #   calnoro      ECHAM's definition, needs calnoro_binary; not for OpenIFS
+  #   none         keep the input ICMGG's fields
+  subgrid_orography: lott_miller
+  # 1 arc-minute DEM, the ETOPO1 Ice surface (not Bed: Bed has bedrock under
+  # Greenland and Antarctica)
+  fine_orography: "/work/ab0246/a270092/input/oifs-48r1/etopo1/ETOPO1_Ice_c_gmt4.grd"
+  calnoro_binary: null  # e.g. "/path/to/calnoro/a.out", only for calnoro
 
   # Reconstruction file name templates ({exp_id} is replaced by experiment_id)
   # These are the defaults — override only if your files differ:

@@ -41,6 +41,9 @@ between them is the method, not the use case:
   paleo_subgrid_oro.py      shells out to calnoro, for ECHAM
   subgrid_oro_lott_miller.py  this one, Lott and Miller, for OpenIFS
 
+Step 15 of a paleo run picks between them with ``paleo.subgrid_orography``;
+paleo_subgrid_oro.py is the entry point for both.
+
 calnoro implements a different definition and cannot serve OpenIFS. Fed
 ECMWF's own 9 km orography it returns a global mean sdor of 43.3 against
 ECMWF's 60.4, with a point-by-point RMS difference of 74.8 against a field mean
@@ -166,6 +169,54 @@ class FineOrography:
 DeltaFn = Callable[[np.ndarray, np.ndarray], np.ndarray]
 
 
+def anomaly_delta(lat: np.ndarray, lon: np.ndarray,
+                  anomaly: np.ndarray) -> DeltaFn:
+    """Turn an orography anomaly on a regular lat/lon grid into a delta.
+
+    This is the paleo path: the fine orography stays the modern DEM and the
+    reconstruction enters only as its difference from the modern reference
+    (PlioMIP's PRISM4 minus its Modern_std, both at 1 degree). Upsampling the
+    reconstruction itself instead gives a field with nothing below its own
+    1 degree spacing, so the statistics measure the edges of its cells: at
+    TCO95 the anisotropy then correlates at 0.04 with the stock field and most
+    angles lie along the grid axes.
+
+    The anomaly is interpolated bilinearly, wrapping in longitude and held
+    constant beyond the outermost latitude rows. Any longitude convention is
+    accepted.
+    """
+    lat = np.asarray(lat, dtype=float)
+    lon = np.asarray(lon, dtype=float)
+    a = np.asarray(anomaly, dtype=float)
+    if a.shape != (lat.size, lon.size):
+        raise ValueError(f"anomaly has shape {a.shape}, coordinates give "
+                         f"{(lat.size, lon.size)}")
+    if not np.isfinite(a).all():
+        raise ValueError("anomaly contains non-finite values")
+
+    order = np.argsort(lat)
+    lat, a = lat[order], a[order]
+    lon = (lon + 180.0) % 360.0 - 180.0
+    order = np.argsort(lon)
+    lon, a = lon[order], a[:, order]
+    lon = np.concatenate([lon[-1:] - 360.0, lon, lon[:1] + 360.0])
+    a = np.concatenate([a[:, -1:], a, a[:, :1]], axis=1)
+
+    def weights(src, tgt):
+        i = np.clip(np.searchsorted(src, tgt) - 1, 0, src.size - 2)
+        w = np.clip((tgt - src[i]) / (src[i + 1] - src[i]), 0.0, 1.0)
+        return i, w
+
+    def delta(flat: np.ndarray, flon: np.ndarray) -> np.ndarray:
+        i, w = weights(lat, np.asarray(flat, dtype=float))
+        rows = (a[i] * (1 - w)[:, None] + a[i + 1] * w[:, None]).astype(np.float32)
+        j, v = weights(lon, (np.asarray(flon, dtype=float) + 180.0) % 360.0 - 180.0)
+        v = v.astype(np.float32)
+        return rows[:, j] * (1 - v) + rows[:, j + 1] * v
+
+    return delta
+
+
 # ---------------------------------------------------------------------------
 # The computation
 # ---------------------------------------------------------------------------
@@ -280,6 +331,10 @@ def compute_sso(
 
     if delta is not None:
         h = h + delta(flat, flon).astype(np.float32)
+        if sea_level_clip:
+            # A negative delta takes land below sea level where the
+            # reconstruction drowns it; it is sea again, so zero again.
+            h = np.maximum(h, 0.0)
 
     # Box mean and standard deviation come from the prefiltered orography
     # itself: they describe the box, not the band-passed residual.
