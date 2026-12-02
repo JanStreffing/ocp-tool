@@ -190,12 +190,10 @@ def run_ocp_tool(config: OCPConfig) -> None:
             print("\nStep 14b: Paleo climatology modification (ICMCL)...")
             modify_paleo_icmcl(config, grid, masks)
 
-            # Step 15: Subgrid-scale orography via calnoro
-            if config.paleo.calnoro_binary:
-                print("\nStep 15: Paleo subgrid-scale orography (calnoro)...")
-                modify_paleo_subgrid_orography(config, grid, masks)
-            else:
-                print("\nStep 15: Skipped calnoro (no binary configured)")
+            # Step 15: Subgrid-scale orography (paleo.subgrid_orography)
+            print(f"\nStep 15: Paleo subgrid-scale orography "
+                  f"({config.paleo.subgrid_orography})...")
+            modify_paleo_subgrid_orography(config, grid, masks)
     
     print("\n" + "=" * 60)
     print(" OCP-Tool processing complete!")

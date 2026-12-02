@@ -32,6 +32,8 @@ The keys that decide what you get:
 - ``options.output_suffix``: appended to the modified ICMGG and the LPJ-GUESS soil file, ``_v2`` unless set. It exists so that a regenerated file does not overwrite one that running experiments still read under its old name. Set ``""`` for a grid with no published predecessor.
 - ``options.generate_rmp``: whether to attempt step 4b at all.
 - ``paleo`` and ``ice``: optional sections, off unless ``enabled: true``. Paleo is documented in full at :doc:`awiesm3:paleo`.
+- ``paleo.subgrid_orography``: how step 15 builds the four subgrid orography fields the gravity-wave drag reads (sdor, isor, anor, slor). ``lott_miller``, the default, is OpenIFS's definition; ``calnoro`` is ECHAM's and needs ``paleo.calnoro_binary``; ``none`` keeps the input file's fields. A config that sets only ``calnoro_binary`` still gets calnoro.
+- ``paleo.fine_orography``: the 1 arc-minute DEM that ``lott_miller`` computes from, ETOPO1 Ice (``ETOPO1_Ice_c_gmt4.grd``). The reconstruction enters as its anomaly from the modern reference, as in step 14, and is never used as the fine orography itself: a 1 degree field upsampled to 1 arc-minute has no relief below 1 degree, so the fields would describe the edges of its cells. Use Ice, not Bed, which has bedrock under Greenland and Antarctica.
 
 Two keys are read and then not used: ``paths.input.fesom_mesh`` and ``ocean.intermediate_resolution``. Changing them does nothing; the mesh comes from ``ocean.mesh_file`` only.
 

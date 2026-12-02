@@ -1,15 +1,30 @@
 """
-Paleo subgrid-scale orography module for OCP-Tool.
+Paleo subgrid-scale orography module for OCP-Tool (step 15).
 
-Replaces convert_topodata.sh + calnoro + create_subgrid_oro.sh + mod_oro_oifs.sh:
+Writes the four subgrid orography fields (sdor 160, isor 161, anor 162,
+slor 163) into the modified ICMGG, by one of two methods chosen with
+``paleo.subgrid_orography``:
 
-1. Prepare topography input for calnoro (remap to r720x360, rename to OROMEA)
-2. Run compiled calnoro binary via subprocess
-3. Post-process calnoro output (SERVICE format → NetCDF, rename variables)
-4. Apply SSO parameters (sdor, isor, anor, slor) to ICMGGaackINIT
+``lott_miller`` (default)
+    The OpenIFS definition, from :mod:`ocp_tool.subgrid_oro_lott_miller`. The
+    statistics are computed from a 1 arc-minute modern DEM
+    (``paleo.fine_orography``, ETOPO1 Ice) with the reconstruction added as
+    its anomaly from the modern reference, the same anomaly method step 14
+    uses for the grid-scale orography.
 
-All interpolation done in Python — no CDO dependency.
-Calnoro itself remains a Fortran binary called via subprocess.
+``calnoro``
+    ECHAM's definition, replacing convert_topodata.sh + calnoro +
+    create_subgrid_oro.sh + mod_oro_oifs.sh:
+
+    1. Prepare topography input for calnoro (remap to r720x360, rename to OROMEA)
+    2. Run compiled calnoro binary via subprocess
+    3. Post-process calnoro output (SERVICE format → NetCDF, rename variables)
+    4. Apply SSO parameters (sdor, isor, anor, slor) to ICMGG
+
+    It returns a global mean sdor of 43 m where ECMWF ship 60 m for the same
+    orography, so it is not the right choice for OpenIFS.
+
+``none`` leaves the input file's fields in place.
 """
 
 import os
@@ -30,6 +45,17 @@ from .paleo_input import (
     _read_netcdf_field,
     _interp_to_gaussian,
     _replace_grib_fields,
+)
+from .subgrid_oro_lott_miller import (
+    PARAM_ANOR,
+    PARAM_ISOR,
+    PARAM_SDOR,
+    PARAM_SLOR,
+    DeltaFn,
+    FineOrography,
+    anomaly_delta,
+    compute_sso,
+    read_target_grid,
 )
 
 
@@ -95,6 +121,26 @@ def _create_topodata_netcdf(
     print(f"  Created topodata.nc: {output_path}")
 
 
+def _service_byte_order(filepath: Path) -> str:
+    """Byte order of a SERVICE file, from its first record marker.
+
+    The first record is the 8-integer header, so its marker reads 32 in the
+    order the file was written in. calnoro writes whatever its compiler
+    defaults to: big-endian builds and little-endian builds both exist.
+    """
+    with open(filepath, 'rb') as f:
+        marker = f.read(4)
+    if len(marker) < 4:
+        raise ValueError(f"{filepath} is too short to be a SERVICE file")
+    for bo in ('>', '<'):
+        if struct.unpack(f'{bo}i', marker)[0] == 32:
+            return bo
+    raise ValueError(
+        f"{filepath} does not start with an 8-integer SERVICE header record "
+        "in either byte order"
+    )
+
+
 def _read_service_file(filepath: Path, nlat: int = 64, nlon: int = 128) -> Dict[int, np.ndarray]:
     """
     Read a Fortran SERVICE format file (as produced by calnoro).
@@ -112,6 +158,7 @@ def _read_service_file(filepath: Path, nlat: int = 64, nlon: int = 128) -> Dict[
     """
     fields = {}
     filesize = os.path.getsize(filepath)
+    bo = _service_byte_order(filepath)
 
     with open(filepath, 'rb') as f:
         while f.tell() < filesize:
@@ -119,10 +166,10 @@ def _read_service_file(filepath: Path, nlat: int = 64, nlon: int = 128) -> Dict[
             rec_len_bytes = f.read(4)
             if len(rec_len_bytes) < 4:
                 break
-            rec_len = struct.unpack('>i', rec_len_bytes)[0]
+            rec_len = struct.unpack(f'{bo}i', rec_len_bytes)[0]
 
             # Read header (8 ints)
-            header = struct.unpack(f'>{rec_len // 4}i', f.read(rec_len))
+            header = struct.unpack(f'{bo}{rec_len // 4}i', f.read(rec_len))
             f.read(4)  # trailing record length
 
             code = header[0]
@@ -133,9 +180,9 @@ def _read_service_file(filepath: Path, nlat: int = 64, nlon: int = 128) -> Dict[
             rec_len_bytes = f.read(4)
             if len(rec_len_bytes) < 4:
                 break
-            rec_len = struct.unpack('>i', rec_len_bytes)[0]
+            rec_len = struct.unpack(f'{bo}i', rec_len_bytes)[0]
             n_vals = rec_len // 4
-            data = np.array(struct.unpack(f'>{n_vals}f', f.read(rec_len)))
+            data = np.array(struct.unpack(f'{bo}{n_vals}f', f.read(rec_len)))
             f.read(4)  # trailing record length
 
             fields[code] = data.reshape(grid_nlat, grid_nlon)
@@ -318,18 +365,125 @@ def apply_subgrid_orography(
 # Top-level entry point
 # ---------------------------------------------------------------------------
 
-def modify_paleo_subgrid_orography(
+def paleo_anomaly_delta(paleo: PaleoConfig) -> DeltaFn:
+    """
+    The reconstruction's orography anomaly from the modern reference, as a
+    delta for :func:`ocp_tool.subgrid_oro_lott_miller.compute_sso`.
+
+    Both fields are clipped at sea level before differencing, as in step 14,
+    so a change in bathymetry does not enter and a modern shelf that is land
+    in the reconstruction rises by its reconstructed height only.
+    """
+    paleo_file = paleo.get_reconstruction_file('topography_file')
+    modern_file = paleo.get_modern_file('modern_topo_file')
+    for path in (paleo_file, modern_file):
+        if not path.exists():
+            raise FileNotFoundError(f"Topography for the paleo anomaly not found: {path}")
+
+    p_data, p_lons, p_lats = _read_netcdf_field(paleo_file)
+    m_data, m_lons, m_lats = _read_netcdf_field(modern_file)
+    if (p_data.shape != m_data.shape or not np.allclose(p_lons, m_lons)
+            or not np.allclose(p_lats, m_lats)):
+        raise ValueError(
+            f"{paleo_file.name} and {modern_file.name} are not on the same grid; "
+            "the anomaly needs both on one grid"
+        )
+    for path, data in ((paleo_file, p_data), (modern_file, m_data)):
+        if not np.isfinite(data).all() or np.abs(data).max() > 1.0e4:
+            raise ValueError(
+                f"{path.name} holds values beyond any real orography "
+                f"(max |z| {np.nanmax(np.abs(data)):.3g} m); missing values are "
+                "not supported here"
+            )
+    anomaly = np.maximum(p_data, 0.0) - np.maximum(m_data, 0.0)
+    print(f"  Topography anomaly {paleo_file.name} - {modern_file.name}: "
+          f"[{anomaly.min():.0f}, {anomaly.max():.0f}] m")
+    return anomaly_delta(p_lats[:, 0], p_lons[0, :], anomaly)
+
+
+def lott_miller_subgrid_orography(
+    config: OCPConfig,
+    masks: Dict[str, np.ndarray],
+) -> Dict[int, np.ndarray]:
+    """
+    Lott and Miller subgrid orography for a paleo run.
+
+    Computed on the reduced Gaussian grid of the modified ICMGG from
+    ``paleo.fine_orography`` plus :func:`paleo_anomaly_delta`, and zeroed over
+    the paleo sea as ECMWF ship them.
+
+    Returns dict mapping OpenIFS GRIB paramId → values on the ICMGG grid.
+    """
+    paleo = config.paleo
+    icmgg_file = config.get_icmgg_output_file()
+    fine_path = paleo.fine_orography
+    if fine_path is None or not Path(fine_path).exists():
+        raise FileNotFoundError(f"paleo.fine_orography not found: {fine_path}")
+
+    print(f"\n  Lott and Miller from {fine_path}")
+    grid = read_target_grid(icmgg_file)
+    land = np.asarray(masks['land'], dtype=bool).ravel()
+    if land.size != grid.size:
+        raise ValueError(
+            f"Paleo land mask has {land.size} points, {icmgg_file.name} has {grid.size}"
+        )
+
+    sso = compute_sso(
+        FineOrography(Path(fine_path)),
+        grid,
+        delta=paleo_anomaly_delta(paleo),
+        land_fraction=land.astype(float),
+        verbose=config.options.verbose,
+    )
+
+    results = {
+        PARAM_SDOR: sso['sdor'],
+        PARAM_ISOR: sso['isor'],
+        PARAM_ANOR: sso['anor'],
+        PARAM_SLOR: sso['slor'],
+    }
+    for code, values in results.items():
+        print(f"    code {code}: land mean {values[land].mean():.4g}, "
+              f"range [{values.min():.4g}, {values.max():.4g}]")
+    return results
+
+
+def calnoro_subgrid_orography(
     config: OCPConfig,
     grid: GaussianGrid,
     masks: Dict[str, np.ndarray],
-) -> Path:
+) -> Dict[int, np.ndarray]:
     """
-    Full subgrid-scale orography pipeline.
+    calnoro (ECHAM) subgrid orography.
 
     1. Prepare calnoro input (topodata.nc)
     2. Run calnoro
     3. Post-process output
-    4. Apply SSO fields to ICMGG
+    4. Map to OpenIFS codes on the Gaussian grid
+
+    Returns dict mapping OpenIFS GRIB paramId → values on the Gaussian grid.
+    """
+    paleo = config.paleo
+    verbose = config.options.verbose
+
+    # Use a temporary working directory for calnoro
+    work_dir = config.output_paths.openifs_modified / f'calnoro_{paleo.experiment_id}'
+    work_dir.mkdir(parents=True, exist_ok=True)
+
+    prepare_calnoro_input(config, work_dir)
+    sso_file = run_calnoro(config, work_dir)
+    sso_fields = postprocess_calnoro_output(sso_file, verbose=verbose)
+    return apply_subgrid_orography(config, grid, masks, sso_fields)
+
+
+def modify_paleo_subgrid_orography(
+    config: OCPConfig,
+    grid: GaussianGrid,
+    masks: Dict[str, np.ndarray],
+) -> Optional[Path]:
+    """
+    Step 15: write the subgrid orography fields into the modified ICMGG, by the
+    method in ``paleo.subgrid_orography``.
 
     Parameters
     ----------
@@ -342,34 +496,31 @@ def modify_paleo_subgrid_orography(
 
     Returns
     -------
-    Path
-        The modified ICMGG file.
+    Path or None
+        The modified ICMGG file, or None when the method is ``none``.
     """
     paleo = config.paleo
     verbose = config.options.verbose
     icmgg_file = config.get_icmgg_output_file()
+    method = paleo.subgrid_orography
+
+    if method == 'none':
+        print("  Subgrid orography left as in the input file "
+              "(paleo.subgrid_orography: none)")
+        return None
 
     print("\n" + "=" * 60)
-    print(f" Paleo Subgrid-Scale Orography: {paleo.experiment_id}")
+    print(f" Paleo Subgrid-Scale Orography ({method}): {paleo.experiment_id}")
     print("=" * 60)
 
-    # Use a temporary working directory for calnoro
-    work_dir = config.output_paths.openifs_modified / f'calnoro_{paleo.experiment_id}'
-    work_dir.mkdir(parents=True, exist_ok=True)
+    if method == 'lott_miller':
+        sso_replacements = lott_miller_subgrid_orography(config, masks)
+    elif method == 'calnoro':
+        sso_replacements = calnoro_subgrid_orography(config, grid, masks)
+    else:
+        raise ValueError(f"Unknown paleo.subgrid_orography: {method!r}")
 
-    # 1. Prepare input
-    prepare_calnoro_input(config, work_dir)
-
-    # 2. Run calnoro
-    sso_file = run_calnoro(config, work_dir)
-
-    # 3. Post-process
-    sso_fields = postprocess_calnoro_output(sso_file, verbose=verbose)
-
-    # 4. Apply to Gaussian grid
-    sso_replacements = apply_subgrid_orography(config, grid, masks, sso_fields)
-
-    # 5. Write to ICMGG
+    # Write to ICMGG
     if sso_replacements:
         print(f"\n  Writing {len(sso_replacements)} SSO fields to {icmgg_file}...")
         _replace_grib_fields(icmgg_file, icmgg_file, sso_replacements, verbose=verbose)
