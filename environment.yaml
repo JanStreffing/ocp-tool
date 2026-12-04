@@ -28,4 +28,4 @@ dependencies:
     # The iceberg generator AWI-ESM3 with an ice sheet runs in this environment
     # (python -s -m fesom_icb_pism.cli, called from esm_tools' ice2fesom).
     # Pinned, so every environment built from this file seeds the same icebergs.
-    - git+https://github.com/JanStreffing/fesom_icb_pism.git@8b756b6
+    - git+https://github.com/esm-tools-plugins/fesom_icb_pism.git@e9d17e43b9802cf54f57c7e98ef649ce6b2aefb2
