@@ -6,7 +6,8 @@ climate files by tools/validate_subgrid_orography.py, which needs ETOPO1 and
 takes a while. These tests cover what step 15 adds around them: the config
 switch, the reconstruction entering as an anomaly rather than as the fine
 orography, the sea mask, the fields landing under the right GRIB codes, and the
-calnoro reader taking either byte order.
+calnoro reader taking either byte order. They also cover the ice sheet
+coupling's route in, an ice model surface on a projected grid.
 """
 
 import struct
@@ -21,6 +22,7 @@ from ocp_tool.config import _load_paleo_config
 from ocp_tool.subgrid_oro_lott_miller import (
     PARAM_ANOR, PARAM_ISOR, PARAM_SDOR, PARAM_SLOR,
     FineOrography, ReducedGaussian, anomaly_delta, compute_sso,
+    projected_surface_delta,
 )
 
 SSO_CODES = (PARAM_SDOR, PARAM_ISOR, PARAM_ANOR, PARAM_SLOR)
@@ -144,6 +146,81 @@ class TestAnomalyDelta:
         a[3, 3] = np.nan
         with pytest.raises(ValueError, match='non-finite'):
             anomaly_delta(self.lat, self.lon, a)
+
+
+# ---------------------------------------------------------------------------
+# projected_surface_delta
+# ---------------------------------------------------------------------------
+class TestProjectedSurfaceDelta:
+    """A toy projection: 1 km per degree, y running opposite to latitude, as
+    PISM's does. The grid spans 10W-10E and 60S-40S at 1 km, y descending."""
+
+    x = np.arange(-10.0, 10.5, 1.0) * 1e3
+    y = np.arange(60.0, 39.5, -1.0) * 1e3
+    lat_max = -40.0
+
+    @staticmethod
+    def to_grid(lon, lat):
+        return lon * 1e3, -lat * 1e3
+
+    def dem(self, tmp_path, value):
+        lat = np.arange(-90 + 0.125, 90, 0.25)
+        lon = np.arange(-180 + 0.125, 180, 0.25)
+        z = np.full((lat.size, lon.size), value)
+        return FineOrography(write_latlon(tmp_path / 'dem.nc', lat, lon, z))
+
+    def make(self, tmp_path, dem_value, surface, to_grid=None):
+        return projected_surface_delta(self.x, self.y, surface,
+                                       self.dem(tmp_path, dem_value),
+                                       to_grid or self.to_grid, self.lat_max)
+
+    def surface(self, value):
+        return np.full((self.y.size, self.x.size), value, dtype=float)
+
+    def test_matching_surface_gives_zero(self, tmp_path):
+        d = self.make(tmp_path, 500.0, self.surface(500.0))
+        lat, lon = np.arange(-70.0, -30.0, 0.7), np.arange(-20.0, 20.0, 0.7)
+        np.testing.assert_allclose(d(lat, lon), 0.0, atol=1e-3)
+
+    def test_raised_surface_only_inside_the_grid(self, tmp_path):
+        d = self.make(tmp_path, 500.0, self.surface(800.0))
+        out = d(np.array([-50.2, -50.2, 20.0]), np.array([0.3, 40.0]))
+        assert out[0, 0] == pytest.approx(300.0, abs=1e-3)
+        assert out[1, 1] == 0.0        # east of the grid
+        assert np.all(out[2] == 0.0)   # north of the grid
+
+    def test_follows_the_grid_coordinates(self, tmp_path):
+        """A surface linear in the grid's own y comes back at the right latitude,
+        whatever the axis order."""
+        surface = np.repeat(self.y[:, None] / 1e3, self.x.size, axis=1)
+        d = self.make(tmp_path, 0.0, surface)
+        out = d(np.array([-55.0, -45.25]), np.array([-3.0, 4.6]))
+        np.testing.assert_allclose(out, [[55.0, 55.0], [45.25, 45.25]], atol=1e-3)
+
+    def test_sea_level_on_both_sides(self, tmp_path):
+        """Bathymetry and a surface below sea level or missing count as 0."""
+        surface = self.surface(-100.0)
+        surface[::2] = np.nan
+        d = self.make(tmp_path, -2000.0, surface)
+        lat, lon = np.arange(-60.0, -40.0, 0.5), np.arange(-10.0, 10.0, 0.5)
+        assert np.all(d(lat, lon) == 0.0)
+
+    def test_rows_north_of_the_domain_are_not_transformed(self, tmp_path):
+        seen = []
+
+        def to_grid(lon, lat):
+            seen.append(np.max(lat))
+            return self.to_grid(lon, lat)
+
+        d = self.make(tmp_path, 0.0, self.surface(10.0), to_grid=to_grid)
+        assert max(seen) <= self.lat_max + 0.5 + 0.25
+        seen.clear()
+        d(np.array([-50.0, -39.6, -39.4, 30.0]), np.array([0.0]))
+        assert max(seen) <= self.lat_max + 0.5
+
+    def test_shape_mismatch_raises(self, tmp_path):
+        with pytest.raises(ValueError, match='surface has shape'):
+            self.make(tmp_path, 0.0, self.surface(0.0).T[:, :-1])
 
 
 # ---------------------------------------------------------------------------

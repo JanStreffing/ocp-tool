@@ -217,6 +217,101 @@ def anomaly_delta(lat: np.ndarray, lon: np.ndarray,
     return delta
 
 
+def projected_surface_delta(
+    x: np.ndarray,
+    y: np.ndarray,
+    surface: np.ndarray,
+    fine: FineOrography,
+    to_grid: Callable[[np.ndarray, np.ndarray], Tuple[np.ndarray, np.ndarray]],
+    lat_max: float,
+    prefilter_arcmin: float = 3.0,
+    verbose: bool = False,
+) -> DeltaFn:
+    """Turn a surface on a regular projected grid into a delta.
+
+    This is the ice sheet path, for a model such as PISM on a polar
+    stereographic grid. Unlike :func:`anomaly_delta` the caller has no modern
+    reference on its own grid, so the reference is built here from ``fine``
+    itself: the DEM as :func:`compute_sso` sees it, clipped at sea level and
+    block-averaged to the same ``prefilter_arcmin``, then averaged into the
+    grid cells that hold its points. Both sides of
+
+        D = max(surface, 0) - reference
+
+    are then surfaces at the grid's resolution, and the bilinear D added back
+    carries nothing finer than the grid. D is zero in cells no DEM point falls
+    into, and outside the grid; non-finite surface values count as sea level.
+
+    ``surface`` is on the (y, x) grid of the 1-D axes ``x`` and ``y``, which
+    must be evenly spaced, in either order. ``to_grid(lon, lat)`` maps
+    longitude and latitude arrays to the grid's own (x, y), including any sign
+    convention the grid has. ``lat_max`` is the northernmost latitude of the
+    grid; fine rows more than half a degree north of it are neither read nor
+    transformed, so the domain is taken to lie in the south.
+    """
+    from scipy.interpolate import RegularGridInterpolator
+
+    x = np.asarray(x, dtype=float)
+    y = np.asarray(y, dtype=float)
+    surface = np.asarray(surface, dtype=float)
+    if surface.shape != (y.size, x.size):
+        raise ValueError(f"surface has shape {surface.shape}, axes give "
+                         f"{(y.size, x.size)}")
+    lat_hi = float(lat_max) + 0.5
+
+    # The fine rows the grid reaches, prefiltered as compute_sso does.
+    ds, flat, flon = fine.open()
+    try:
+        src_arcmin = 360.0 * 60.0 / len(flon)
+        blk = max(int(round(prefilter_arcmin / src_arcmin)), 1)
+        ny2 = (len(flat) // blk) * blk
+        nx2 = (len(flon) // blk) * blk
+        nrow = int(np.searchsorted(flat[:ny2], lat_hi))
+        nrow = min(((nrow + blk - 1) // blk) * blk, ny2)
+        h = np.asarray(ds[fine.variable][:nrow, :nx2], dtype=np.float32)
+    finally:
+        ds.close()
+    h = np.maximum(h, 0.0)
+    h = h.reshape(nrow // blk, blk, nx2 // blk, blk).mean(axis=(1, 3))
+    blat = flat[:nrow].reshape(-1, blk).mean(axis=1)
+    blon = flon[:nx2].reshape(-1, blk).mean(axis=1)
+
+    # Each prefiltered point into the grid cell holding it.
+    gx, gy = to_grid(*np.meshgrid(blon, blat))
+    dx, dy = x[1] - x[0], y[1] - y[0]
+    i = np.rint((gx - x[0]) / dx).astype(np.int64)
+    j = np.rint((gy - y[0]) / dy).astype(np.int64)
+    inside = (i >= 0) & (i < x.size) & (j >= 0) & (j < y.size)
+    cell = j[inside] * x.size + i[inside]
+    count = np.bincount(cell, minlength=x.size * y.size).reshape(y.size, x.size)
+    total = np.bincount(cell, weights=h[inside].astype(np.float64),
+                        minlength=x.size * y.size).reshape(y.size, x.size)
+
+    top = np.maximum(np.where(np.isfinite(surface), surface, 0.0), 0.0)
+    D = np.where(count > 0, top - total / np.maximum(count, 1), 0.0)
+    if verbose:
+        seen = count > 0
+        print(f"  surface minus DEM at grid resolution: mean "
+              f"{D[seen].mean() if seen.any() else 0.0:.1f} m, RMS "
+              f"{np.sqrt((D[seen] ** 2).mean()) if seen.any() else 0.0:.1f} m, "
+              f"range [{D.min():.0f}, {D.max():.0f}] m, over {int(seen.sum())} cells")
+
+    # Ascending axes for the interpolator.
+    ox, oy = np.argsort(x), np.argsort(y)
+    interp = RegularGridInterpolator((y[oy], x[ox]), D[np.ix_(oy, ox)],
+                                     bounds_error=False, fill_value=0.0)
+
+    def delta(flat: np.ndarray, flon: np.ndarray) -> np.ndarray:
+        out = np.zeros((flat.size, flon.size), dtype=np.float32)
+        rows = np.nonzero(flat <= lat_hi)[0]
+        if rows.size:
+            gx, gy = to_grid(*np.meshgrid(flon, flat[rows]))
+            out[rows] = interp((gy, gx)).astype(np.float32)
+        return out
+
+    return delta
+
+
 # ---------------------------------------------------------------------------
 # The computation
 # ---------------------------------------------------------------------------

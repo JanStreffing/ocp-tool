@@ -408,7 +408,7 @@ def _message_key(gid) -> FieldKey:
     return _message_code(gid), int(eccodes.codes_get(gid, 'level'))
 
 
-def _get_grib_field_by_code(
+def read_grib_field(
     grib_file: Path,
     param_code: int,
     level: Optional[int] = None,
@@ -416,8 +416,10 @@ def _get_grib_field_by_code(
     """
     Read a single GRIB field by code, returning (values, lats, lons).
 
-    Returns the first matching message. Pass ``level`` to disambiguate fields
-    that exist on more than one level, such as the multi-layer snow block.
+    Returns the first matching message, or (None, None, None) if there is
+    none. Pass ``level`` to disambiguate fields that exist on more than one
+    level, such as the multi-layer snow block. Public, because esm_tools'
+    PISM coupling (make_sso_oifs.py) reads the ICMGG with it.
     """
     with open(grib_file, 'rb') as f:
         while True:
@@ -436,6 +438,10 @@ def _get_grib_field_by_code(
     return None, None, None
 
 
+# The name used inside ocp-tool and its tests.
+_get_grib_field_by_code = read_grib_field
+
+
 def _read_all_grib_fields(grib_file: Path) -> Dict[FieldKey, np.ndarray]:
     """
     Read all fields from a GRIB file, keyed by (code, level).
@@ -443,7 +449,7 @@ def _read_all_grib_fields(grib_file: Path) -> Dict[FieldKey, np.ndarray]:
     Keying on the code alone would collapse the five layers of the CY48R1
     snow block onto one entry. Where a (code, level) pair genuinely repeats —
     some ICMGG files carry lsm, cl and dl twice — the first occurrence wins,
-    matching :func:`_get_grib_field_by_code`.
+    matching :func:`read_grib_field`.
     """
     fields: Dict[FieldKey, np.ndarray] = {}
     with open(grib_file, 'rb') as f:
