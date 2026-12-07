@@ -7,7 +7,8 @@ takes a while. These tests cover what step 15 adds around them: the config
 switch, the reconstruction entering as an anomaly rather than as the fine
 orography, the sea mask, the fields landing under the right GRIB codes, and the
 calnoro reader taking either byte order. They also cover the ice sheet
-coupling's route in, an ice model surface on a projected grid.
+coupling's route in, an ice model surface on a projected grid, and the zonal
+high-pass, whose sigma changes with latitude.
 """
 
 import struct
@@ -22,7 +23,7 @@ from ocp_tool.config import _load_paleo_config
 from ocp_tool.subgrid_oro_lott_miller import (
     PARAM_ANOR, PARAM_ISOR, PARAM_SDOR, PARAM_SLOR,
     FineOrography, ReducedGaussian, anomaly_delta, compute_sso,
-    projected_surface_delta,
+    projected_surface_delta, zonal_gaussian,
 )
 
 SSO_CODES = (PARAM_SDOR, PARAM_ISOR, PARAM_ANOR, PARAM_SLOR)
@@ -258,6 +259,42 @@ class TestComputeSso:
 # ---------------------------------------------------------------------------
 # The paleo anomaly from the reconstruction files
 # ---------------------------------------------------------------------------
+class TestZonalHighpass:
+    """The zonal high-pass needs its own sigma in every row."""
+
+    def test_matches_a_periodic_gaussian_per_row(self):
+        from scipy.ndimage import gaussian_filter1d
+        rng = np.random.default_rng(1)
+        field = rng.standard_normal((5, 360))
+        # From about two grid points up a sampled kernel is the same filter;
+        # the high-pass itself uses tens of points even at the equator.
+        sigma = np.array([2.0, 5.0, 11.0, 23.0, 60.0])
+        out = zonal_gaussian(field, sigma)
+        for row, s in zip(range(5), sigma):
+            ref = gaussian_filter1d(field[row], s, mode='wrap', truncate=12.0)
+            np.testing.assert_allclose(out[row], ref, atol=1e-8)
+
+    def test_very_large_sigma_gives_the_row_mean(self):
+        field = np.arange(40, dtype=float).reshape(2, 20)
+        out = zonal_gaussian(field, np.array([1e6, 1e6]))
+        np.testing.assert_allclose(out, np.broadcast_to(field.mean(axis=1, keepdims=True), field.shape))
+
+    def test_no_meridional_structure_from_the_filter(self, tmp_path):
+        # Orography that varies only with longitude has no meridional gradient,
+        # so it has no anisotropy to find. With one sigma per band of rows the
+        # smoothed field stepped at the band edges, and isor came out about
+        # 0.65 in every southern row; per row it stays small.
+        step = 0.25
+        lat = np.arange(-90 + step / 2, 90, step)
+        lon = np.arange(-180 + step / 2, 180, step)
+        z = 1000 + 300 * np.sin(4 * np.radians(np.meshgrid(lon, lat)[0]))
+        fine = FineOrography(write_latlon(tmp_path / 'dem.nc', lat, lon, z))
+        grid = small_grid(64, 128)
+        isor = compute_sso(fine, grid)['isor'].reshape(64, 128).max(axis=1)
+        south = (grid.row_lat < -30) & (grid.row_lat > -85)
+        assert np.median(isor[south]) < 0.3
+
+
 class TestPaleoAnomaly:
     lat = np.arange(-89.5, 90, 1.0)
     lon = np.arange(-179.5, 180, 1.0)
