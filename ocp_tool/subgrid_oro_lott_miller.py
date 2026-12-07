@@ -341,6 +341,23 @@ def interpolate_to_fine(values: np.ndarray, grid: ReducedGaussian,
     return row_interp(j0) * (1 - wlat)[:, None] + row_interp(j1) * wlat[:, None]
 
 
+def zonal_gaussian(field: np.ndarray, sigma: np.ndarray) -> np.ndarray:
+    """Periodic Gaussian smoothing along each row, with a sigma per row.
+
+    ``field`` is (rows, nlon) on a regular longitude axis and ``sigma`` holds
+    one standard deviation per row, in grid points. The filter is applied in
+    Fourier space, so it is exact for any sigma, including the very large
+    ones of the polar rows, and costs the same for every row.
+    """
+    field = np.asarray(field)
+    sigma = np.asarray(sigma, dtype=float).reshape(-1, 1)
+    nx = field.shape[1]
+    k = np.fft.rfftfreq(nx)[None, :]
+    spec = np.fft.rfft(field, axis=1)
+    spec *= np.exp(-0.5 * (2.0 * np.pi * k * sigma) ** 2)
+    return np.fft.irfft(spec, n=nx, axis=1).astype(field.dtype)
+
+
 def compute_sso(
     fine: FineOrography,
     grid: ReducedGaussian,
@@ -485,14 +502,13 @@ def compute_sso(
         sm = gaussian_filter1d(h, highpass_km / row_km, axis=0, mode="nearest")
         # Zonal spacing shrinks as cos(lat), so a single sigma in grid points
         # would smooth over far too short a distance near the poles, which is
-        # exactly where the ice sheets are. Apply it in latitude bands of a few
-        # degrees, each with its own sigma.
-        band = max(int(round(3.0 / (180.0 / ny))), 1)
-        for b0 in range(0, ny, band):
-            b1 = min(b0 + band, ny)
-            coslat = max(np.cos(np.radians(flat[b0:b1])).mean(), 1e-3)
-            sig = highpass_km / (360.0 / nx * 111.0 * coslat)
-            sm[b0:b1] = gaussian_filter1d(sm[b0:b1], sig, axis=1, mode="wrap")
+        # exactly where the ice sheets are. Each row gets its own sigma. One
+        # sigma per band of rows is not enough: near the pole cos(lat) changes
+        # a lot inside a band, the smoothed field then steps at every band
+        # edge, and the meridional gradient of that step shows as rings in
+        # anor, isor and slor around the pole.
+        coslat = np.maximum(np.cos(np.radians(flat)), 1e-3)
+        sm = zonal_gaussian(sm, highpass_km / (360.0 / nx * 111.0 * coslat))
         resid = h - sm
     else:
         gso = mean if grid_scale_orography is None else np.asarray(
